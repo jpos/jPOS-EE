@@ -182,7 +182,7 @@ subprojects {
 
             // Keep patched Commons libraries above older transitive versions.
             force 'org.apache.commons:commons-compress:1.28.0'
-            force 'org.apache.commons:commons-lang3:3.21.0'
+            force 'org.apache.commons:commons-lang3:3.22.0'
 
         }
     }

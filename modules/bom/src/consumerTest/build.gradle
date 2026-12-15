@@ -1,0 +1,74 @@
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+plugins { id 'java' }
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            maven {
+                url = uri(providers.gradleProperty('bomRepository').get())
+                metadataSources {
+                    if (providers.gradleProperty('metadataFormat').get() == 'pom') {
+                        mavenPom()
+                        ignoreGradleMetadataRedirection()
+                    } else {
+                        gradleMetadata()
+                    }
+                }
+            }
+        }
+        filter { includeModule('org.jpos.ee', 'jposee-bom') }
+    }
+    mavenCentral()
+}
+
+configurations {
+    xjcTool { canBeConsumed = false; canBeResolved = true }
+    emptyConsumer { canBeConsumed = false; canBeResolved = true }
+}
+
+def expected = [
+    'org.apache.commons:commons-lang3': '3.22.0',
+    'org.hibernate:hibernate-validator': '6.2.6.Final',
+    'jakarta.xml.bind:jakarta.xml.bind-api': '4.0.6',
+    'io.agroal:agroal-api': '3.3',
+    'io.agroal:agroal-pool': '3.3',
+    'org.glassfish.jaxb:jaxb-runtime': '4.0.10',
+    'org.bouncycastle:bcprov-jdk18on': '1.87',
+    'org.bouncycastle:bcpkix-jdk18on': '1.87',
+    'org.bouncycastle:bcpg-jdk18on': '1.87',
+    'org.bouncycastle:bcutil-jdk18on': '1.87'
+]
+def bom = "org.jpos.ee:jposee-bom:${providers.gradleProperty('bomVersion').get()}"
+dependencies {
+    implementation platform(bom)
+    expected.keySet().each { implementation it }
+    xjcTool platform(bom)
+    xjcTool 'org.glassfish.jaxb:jaxb-xjc'
+    emptyConsumer platform(bom)
+}
+
+tasks.register('verifyConsumer') {
+    doLast {
+        def verify = { configuration, versions ->
+            // Resolve artifacts too: metadata-only resolution can hide missing jars.
+            assert !configuration.files.empty
+            def resolved = [:]
+            configuration.incoming.resolutionResult.allComponents.each {
+                if (it.id instanceof ModuleComponentIdentifier) {
+                    resolved["${it.id.group}:${it.id.module}".toString()] = it.id.version
+                }
+            }
+            versions.each { coordinate, version ->
+                assert resolved[coordinate] == version : "${coordinate}: expected ${version}, got ${resolved[coordinate]}"
+            }
+        }
+        verify(configurations.runtimeClasspath, expected)
+        verify(configurations.xjcTool, [
+            'org.glassfish.jaxb:jaxb-xjc': '4.0.10',
+            'jakarta.xml.bind:jakarta.xml.bind-api': '4.0.6'
+        ])
+        assert configurations.emptyConsumer.files.empty : 'A BOM must not pull in libraries'
+        println "Verified ${providers.gradleProperty('metadataFormat').get()} consumption, XJC and constraint-only behavior"
+    }
+}

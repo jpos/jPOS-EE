@@ -32,6 +32,9 @@ kafka = '4.4.0'
 awssdk = '2.61.0'
 jakartaWsRs = '4.0.0'
 
+jaxbImplementation = "4.0.10"
+bouncycastle = "1.87"
+
 [libraries]
 jpos = { module = "org.jpos:jpos", version.ref = "jpos" }
 commonsLang3 = { module = "org.apache.commons:commons-lang3", version.ref = "commonsLang3" }
@@ -86,6 +89,15 @@ kafka_streams = { module = 'org.apache.kafka:kafka-streams', version.ref = 'kafk
 aws_paymentcryptography = { module = 'software.amazon.awssdk:paymentcryptography', version.ref = 'awssdk' }
 aws_paymentcryptography_data = { module = 'software.amazon.awssdk:paymentcryptographydata', version.ref = 'awssdk' }
 jakartaWsRs = { module = 'jakarta.ws.rs:jakarta.ws.rs-api', version.ref = 'jakartaWsRs' }
+
+# Shared-family constraints also consumed by downstream applications.
+agroalApi = { module = "io.agroal:agroal-api", version.ref = "agroal" }
+jaxbRuntime = { module = "org.glassfish.jaxb:jaxb-runtime", version.ref = "jaxbImplementation" }
+jaxbXjc = { module = "org.glassfish.jaxb:jaxb-xjc", version.ref = "jaxbImplementation" }
+bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
+bcpg = { module = "org.bouncycastle:bcpg-jdk18on", version.ref = "bouncycastle" }
+bcutil = { module = "org.bouncycastle:bcutil-jdk18on", version.ref = "bouncycastle" }
 
 [bundles]
 jackson = [

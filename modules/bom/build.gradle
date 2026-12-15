@@ -3,18 +3,23 @@ apply plugin: 'java-platform'
 
 description = 'jPOS-EE :: BOM'
 
+// Only the production catalog is exported; testlibs and plugin aliases are not.
+// Use Gradle's public API rather than depending on provider implementation classes.
+def catalog = extensions.getByType(VersionCatalogsExtension).named('libs')
+def managed = new TreeMap<String, MinimalExternalModuleDependency>()
+// Preserve the legacy JUnit exclusion even if a test alias enters libs.
+catalog.libraryAliases.findAll { !it.startsWith('junit') }.each { alias ->
+    def dependency = catalog.findLibrary(alias).get().get()
+    def coordinate = dependency.module.toString()
+    def previous = managed.putIfAbsent(coordinate, dependency)
+    if (previous != null && previous.versionConstraint != dependency.versionConstraint) {
+        throw new GradleException("Conflicting BOM catalog aliases for ${coordinate}")
+    }
+}
+
 dependencies {
     constraints {
-        println "bom {"
-        libs.properties.sort().each{ k,v->
-            if (v instanceof org.gradle.api.internal.provider.TransformBackedProvider) { // there has to be a better way
-                if (!k.startsWith("junit")) {
-                    println "  ${k}:${v.get()}"
-                    api v
-                }
-            } 
-        }
-        println "}"
+        managed.values().each { dependency -> api dependency }
     }
 }
 
@@ -31,8 +36,55 @@ publishing {
     }
     repositories {
         maven {
+            name = 'consumerTest'
+            url = layout.buildDirectory.dir('consumer-repository')
+        }
+        maven {
             url = 'file:///opt/local/maven'
         }
     }
 }
 
+// Resolve the published platform, not a project dependency, in an isolated build.
+['gradle', 'pom'].each { format ->
+    def verification = tasks.register("verify${format.capitalize()}Consumer", GradleBuild) {
+        group = 'verification'
+        description = "Verify versionless consumers using ${format} BOM metadata"
+        dependsOn project.tasks.named('publishMavenJavaPublicationToConsumerTestRepository')
+        dir = file('src/consumerTest')
+        buildName = "bom-consumer-${format}"
+        tasks = ['verifyConsumer']
+        startParameter.projectProperties = [
+            bomRepository: layout.buildDirectory.dir('consumer-repository').get().asFile.absolutePath,
+            bomVersion: project.version.toString(),
+            metadataFormat: format
+        ]
+    }
+    tasks.named('check') { dependsOn verification }
+}
+
+def verifyPublication = tasks.register('verifyBomPublication') {
+    group = 'verification'
+    dependsOn 'generatePomFileForMavenJavaPublication', 'generateMetadataFileForMavenJavaPublication'
+    doLast {
+        def expected = managed.collectEntries { coordinate, dependency ->
+            [(coordinate): dependency.versionConstraint.requiredVersion]
+        }
+        def pom = new groovy.xml.XmlSlurper().parse(layout.buildDirectory.file('publications/mavenJava/pom-default.xml').get().asFile)
+        def entries = pom.dependencyManagement.dependencies.dependency
+        def actual = entries.collectEntries { [("${it.groupId}:${it.artifactId}".toString()): it.version.text()] }
+        assert entries.size() == actual.size() : 'Duplicate POM constraints'
+        assert actual == expected : 'POM constraints differ from the catalog'
+        assert pom.dependencies.dependency.size() == 0 : 'BOM must contain constraints only'
+        def metadata = new groovy.json.JsonSlurper().parse(layout.buildDirectory.file('publications/mavenJava/module.json').get().asFile)
+        metadata.variants.each { variant ->
+            def constraints = variant.dependencyConstraints
+            def versions = constraints.collectEntries { [("${it.group}:${it.module}".toString()): it.version.requires] }
+            assert constraints.size() == versions.size() : 'Duplicate Gradle constraints'
+            assert versions == expected : 'Gradle constraints differ from the catalog'
+            assert !variant.dependencies : 'BOM must contain constraints only'
+        }
+        println "Verified ${expected.size()} unique constraints in POM and Gradle metadata"
+    }
+}
+tasks.named('check') { dependsOn verifyPublication }

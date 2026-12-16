@@ -236,6 +236,8 @@ class SAFTest {
 
             assertNull(invokeSend(saf, entry));
 
+            assertNotNull(response.getPackager());
+            assertNotNull(composite.getPackager());
             ISOMsg stored = (ISOMsg) space.rdp("test-saf.response");
             assertNotNull(stored);
             assertNull(stored.getPackager());
@@ -243,6 +245,54 @@ class SAFTest {
             assertEquals("00", stored.getString(39));
             assertEquals("inner", stored.getString("127.2"));
         } finally {
+            close(space);
+        }
+    }
+
+    @Test
+    void retryCodeThenApprovalDrainsPersistentQueue(@TempDir Path dir) throws Exception {
+        Space<String, Object> space = new JESpace<>("saf-retry-test", dir.toString());
+        String threadName = Thread.currentThread().getName();
+        try {
+            SAF saf = new SAF() {
+                int iterations;
+
+                @Override
+                public boolean running() {
+                    return iterations++ < 2;
+                }
+            };
+            saf.setName("test-saf");
+            saf.metrics = new SAFMetrics(new SimpleMeterRegistry(), saf.getName());
+            saf.psp = space;
+            saf.queue = saf.getName();
+            saf.head = saf.queue + ".head";
+            saf.delayQueue = saf.queue + ".delayed";
+            saf.retryResponseCodes = "91";
+            saf.validResponseCodes = "00";
+            saf.flagRetransmissions = "";
+            ISOMsg retry = response("0230", "91");
+            ISOMsg approval = response("0230", "00");
+            var mux = new PackagingMux(null) {
+                int attempts;
+
+                @Override
+                public ISOMsg request(ISOMsg m, long timeout) {
+                    assertEquals("123456", m.getString(11));
+                    super.request(m, timeout);
+                    return ++attempts == 1 ? retry : approval;
+                }
+            };
+            saf.mux = mux;
+            saf.send(receivedFromAChannel(), "reply", 0L, false);
+            saf.run();
+
+            assertEquals(2, mux.attempts);
+            assertEquals("00", ((ISOMsg) space.rdp("reply")).getString(39));
+            assertNull(space.rdp(saf.queue));
+            assertNull(space.rdp(saf.head));
+        } finally {
+            Thread.currentThread().setName(threadName);
             close(space);
         }
     }
@@ -340,7 +390,7 @@ class SAFTest {
     }
 
     // Does to the request what BaseChannel.send does: it sets the channel's packager.
-    private static final class PackagingMux implements MUX {
+    private static class PackagingMux implements MUX {
         private final ISOMsg response;
         private ISOMsg sent;
 

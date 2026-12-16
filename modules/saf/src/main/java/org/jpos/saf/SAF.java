@@ -267,7 +267,7 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
             if (resp == null) {
                 // we don't count if we don't get a response, the request
                 // will expire at its expiration time
-                return entry;
+                return retain(entry);
             }
             if (resp.hasField(39)) {
                 String rc = resp.getString(39);
@@ -281,7 +281,7 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
                             + "' is in retry-response-codes list ("
                             + retryResponseCodes + ")");
                     Logger.log(evt);
-                    return entry;
+                    return retain(entry);
                 }
                 entry.count++;
                 if ("*".equals(validResponseCodes) || validResponseCodes.indexOf(rc) >= 0) {
@@ -297,11 +297,11 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
                         if (entry.wipePreviousResponse)
                             SpaceUtil.wipe(psp, entry.responseKey);
                         // the response comes from the channel with its packager (see withoutPackager)
-                        resp.setPackager(null);
+                        ISOMsg stored = withoutPackager(resp);
                         if (entry.responseTimeout > 0L)
-                            psp.out(entry.responseKey, resp, entry.responseTimeout);
+                            psp.out(entry.responseKey, stored, entry.responseTimeout);
                         else
-                            psp.out(entry.responseKey, resp);
+                            psp.out(entry.responseKey, stored);
                     }
                     return null;
                 } else {
@@ -323,14 +323,15 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
             evt.addMessage(e);
             Logger.log(evt);
         } finally {
-            // Sending sets the channel's packager on entry.msg (BaseChannel.send), and
-            // run() writes a kept entry back to the space (see withoutPackager).
-            // Keep a copy: after a MUX timeout the channel may still hold, and change,
-            // the message it was given. Changes made before this point stay in the copy.
-            if (entry.msg != null)
-                entry.msg = withoutPackager(entry.msg);
             metrics.sendCompleted(System.nanoTime() - start);
         }
+        return retain(entry);
+    }
+
+    private static Entry retain(Entry entry) {
+        // The channel can still hold the sent message after a MUX timeout.
+        if (entry.msg != null)
+            entry.msg = withoutPackager(entry.msg);
         return entry;
     }
 

@@ -159,6 +159,9 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
 
     /**
      * queue message for transmission
+     * <p>
+     * The queue holds a copy of {@code msg} without its packager; the response
+     * put on the space under {@code responseKey} has no packager either.
      *
      * @param msg             message to send
      * @param responseKey     if not null, on response, put the response message on the space
@@ -169,7 +172,23 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
         // if pre-message-delay is not configured (default is 0) then the message can be put
         // main queue itself. Otherwise it will be placed in delayQueue till the DelayTask moves it back.
         String q = (preMessageDelay > 0L) ? delayQueue : queue;
-        psp.out(q, new Entry(msg, responseKey, responseTimeout, wipe));
+        psp.out(q, new Entry(withoutPackager(msg), responseKey, responseTimeout, wipe));
+    }
+
+    /**
+     * Returns a copy of {@code msg} with no packager, for storage in the space.
+     * <p>
+     * ISOMsg serializes its packager as a class name, and a persistent space
+     * such as JESpace refuses to read that back under jPOS's default
+     * deserialization filter: the read fails with a {@link org.jpos.space.SpaceError}.
+     * A message received from a channel carries packagers on itself and on its
+     * composite fields. {@code setPackager(null)} clears them all. The copy keeps
+     * the caller's message unchanged.
+     */
+    private static ISOMsg withoutPackager(ISOMsg msg) {
+        ISOMsg copy = (ISOMsg) msg.clone();
+        copy.setPackager(null);
+        return copy;
     }
 
     public void dump(PrintStream p, String indent) {
@@ -277,6 +296,8 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
                     if (entry.responseKey != null) {
                         if (entry.wipePreviousResponse)
                             SpaceUtil.wipe(psp, entry.responseKey);
+                        // the response comes from the channel with its packager (see withoutPackager)
+                        resp.setPackager(null);
                         if (entry.responseTimeout > 0L)
                             psp.out(entry.responseKey, resp, entry.responseTimeout);
                         else
@@ -302,6 +323,12 @@ public class SAF extends QBeanSupport implements Runnable, Loggeable {
             evt.addMessage(e);
             Logger.log(evt);
         } finally {
+            // Sending sets the channel's packager on entry.msg (BaseChannel.send), and
+            // run() writes a kept entry back to the space (see withoutPackager).
+            // Keep a copy: after a MUX timeout the channel may still hold, and change,
+            // the message it was given. Changes made before this point stay in the copy.
+            if (entry.msg != null)
+                entry.msg = withoutPackager(entry.msg);
             metrics.sendCompleted(System.nanoTime() - start);
         }
         return entry;

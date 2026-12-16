@@ -25,15 +25,21 @@ import org.jpos.iso.ISOException;
 import org.jpos.iso.ISOMsg;
 import org.jpos.iso.ISOResponseListener;
 import org.jpos.iso.MUX;
+import org.jpos.iso.packager.ISO87APackager;
+import org.jpos.space.JESpace;
+import org.jpos.space.Space;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -151,6 +157,164 @@ class SAFTest {
         assertEquals(1L, exceptionRegistry.find("jpos.saf.send.duration").timer().count());
     }
 
+    // A persistent space does not restore an ISOMsg that names a packager class
+    // (ISOMsg.readPackager rejects it under the default deserialization filter).
+    // A message received from a channel carries packagers on the message and on its
+    // composite fields, so the SAF must queue a copy without them.
+    @Test
+    void queuedMessageThatCarriesPackagersCanBeReadBackFromAPersistentSpace(@TempDir Path dir)
+      throws Exception
+    {
+        Space<String, Object> space = new JESpace<>("saf-queue-test", dir.toString());
+        try {
+            SAF saf = newSAF(new SimpleMeterRegistry(), new StaticMux(null));
+            saf.psp = space;
+            saf.queue = saf.getName();
+            ISOMsg msg = receivedFromAChannel();
+
+            saf.send(msg);
+
+            SAF.Entry stored = (SAF.Entry) space.rdp(saf.queue);
+            assertNotNull(stored);
+            assertNull(stored.msg.getPackager());
+            assertNull(((ISOMsg) stored.msg.getComponent(127)).getPackager());
+            assertEquals("0220", stored.msg.getMTI());
+            assertEquals("123456", stored.msg.getString(11));
+            assertEquals("inner", stored.msg.getString("127.2"));
+            assertNotNull(msg.getPackager(), "the caller's message must not change");
+            assertNotNull(((ISOMsg) msg.getComponent(127)).getPackager(), "the caller's message must not change");
+        } finally {
+            close(space);
+        }
+    }
+
+    // BaseChannel.send sets the channel's packager on the message it sends. When the SAF
+    // keeps the entry for another attempt (no response, or a retry response code), it
+    // writes the entry back to the space, and that write must not carry the packager.
+    // The kept message is a copy, because the channel may still hold the one it was given.
+    @Test
+    void entryKeptForAnotherAttemptCanBeReadBackFromAPersistentSpace(@TempDir Path dir)
+      throws Exception
+    {
+        Space<String, Object> space = new JESpace<>("saf-head-test", dir.toString());
+        try {
+            PackagingMux mux = new PackagingMux(null);
+            SAF saf = newSAF(new SimpleMeterRegistry(), mux);
+            saf.psp = space;
+            SAF.Entry entry = new SAF.Entry(request("0220"));
+
+            SAF.Entry kept = invokeSend(saf, entry);
+            assertNotSame(mux.sent, kept.msg);
+            space.out("test-saf.head", kept);   // what SAF.run() does with an entry it keeps
+
+            SAF.Entry stored = (SAF.Entry) space.rdp("test-saf.head");
+            assertNotNull(stored);
+            assertNull(stored.msg.getPackager());
+            assertEquals("0220", stored.msg.getMTI());
+        } finally {
+            close(space);
+        }
+    }
+
+    // The response comes from the channel with the channel's packager. With a
+    // response key, the SAF puts it in the space for the caller to read.
+    @Test
+    void responseLeftForTheCallerCanBeReadBackFromAPersistentSpace(@TempDir Path dir)
+      throws Exception
+    {
+        Space<String, Object> space = new JESpace<>("saf-response-test", dir.toString());
+        try {
+            ISOMsg response = response("0230", "00");
+            ISOMsg composite = new ISOMsg(127);
+            composite.set(2, "inner");
+            composite.setPackager(new ISO87APackager());
+            response.set(composite);
+            response.setPackager(new ISO87APackager());
+            SAF saf = newSAF(new SimpleMeterRegistry(), new PackagingMux(response));
+            saf.psp = space;
+            SAF.Entry entry = new SAF.Entry(request("0220"), "test-saf.response", 0L, false);
+
+            assertNull(invokeSend(saf, entry));
+
+            assertNotNull(response.getPackager());
+            assertNotNull(composite.getPackager());
+            ISOMsg stored = (ISOMsg) space.rdp("test-saf.response");
+            assertNotNull(stored);
+            assertNull(stored.getPackager());
+            assertNull(((ISOMsg) stored.getComponent(127)).getPackager());
+            assertEquals("00", stored.getString(39));
+            assertEquals("inner", stored.getString("127.2"));
+        } finally {
+            close(space);
+        }
+    }
+
+    @Test
+    void retryCodeThenApprovalDrainsPersistentQueue(@TempDir Path dir) throws Exception {
+        Space<String, Object> space = new JESpace<>("saf-retry-test", dir.toString());
+        String threadName = Thread.currentThread().getName();
+        try {
+            SAF saf = new SAF() {
+                int iterations;
+
+                @Override
+                public boolean running() {
+                    return iterations++ < 2;
+                }
+            };
+            saf.setName("test-saf");
+            saf.metrics = new SAFMetrics(new SimpleMeterRegistry(), saf.getName());
+            saf.psp = space;
+            saf.queue = saf.getName();
+            saf.head = saf.queue + ".head";
+            saf.delayQueue = saf.queue + ".delayed";
+            saf.retryResponseCodes = "91";
+            saf.validResponseCodes = "00";
+            saf.flagRetransmissions = "";
+            ISOMsg retry = response("0230", "91");
+            ISOMsg approval = response("0230", "00");
+            var mux = new PackagingMux(null) {
+                int attempts;
+
+                @Override
+                public ISOMsg request(ISOMsg m, long timeout) {
+                    assertEquals("123456", m.getString(11));
+                    super.request(m, timeout);
+                    return ++attempts == 1 ? retry : approval;
+                }
+            };
+            saf.mux = mux;
+            saf.send(receivedFromAChannel(), "reply", 0L, false);
+            saf.run();
+
+            assertEquals(2, mux.attempts);
+            assertEquals("00", ((ISOMsg) space.rdp("reply")).getString(39));
+            assertNull(space.rdp(saf.queue));
+            assertNull(space.rdp(saf.head));
+        } finally {
+            Thread.currentThread().setName(threadName);
+            close(space);
+        }
+    }
+
+    // JESpace.close() declares a Berkeley JE exception, and JE is only on the runtime
+    // classpath of this module, so the call goes through reflection.
+    private static void close(Space<?, ?> space) throws Exception {
+        space.getClass().getMethod("close").invoke(space);
+    }
+
+    private static ISOMsg receivedFromAChannel() throws ISOException {
+        // Any packager class shows the problem; ISO87APackager has a no-argument constructor.
+        ISOMsg msg = new ISOMsg("0220");
+        msg.set(11, "123456");
+        ISOMsg composite = new ISOMsg(127);
+        composite.set(2, "inner");
+        composite.setPackager(new ISO87APackager());
+        msg.set(composite);
+        msg.setPackager(new ISO87APackager());
+        return msg;
+    }
+
     private static SAF newSAF(SimpleMeterRegistry registry, MUX mux) {
         SAF saf = new SAF();
         saf.setName("test-saf");
@@ -207,6 +371,37 @@ class SAFTest {
 
         @Override
         public ISOMsg request(ISOMsg m, long timeout) {
+            return response;
+        }
+
+        @Override
+        public void request(ISOMsg m, long timeout, ISOResponseListener r, Object handBack) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void send(ISOMsg m) throws IOException, ISOException {
+        }
+
+        @Override
+        public boolean isConnected() {
+            return true;
+        }
+    }
+
+    // Does to the request what BaseChannel.send does: it sets the channel's packager.
+    private static class PackagingMux implements MUX {
+        private final ISOMsg response;
+        private ISOMsg sent;
+
+        private PackagingMux(ISOMsg response) {
+            this.response = response;
+        }
+
+        @Override
+        public ISOMsg request(ISOMsg m, long timeout) {
+            m.setPackager(new ISO87APackager());
+            sent = m;
             return response;
         }
 

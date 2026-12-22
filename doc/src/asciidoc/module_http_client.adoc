@@ -33,11 +33,45 @@ The `HttpQuery` participant has the following configuration properties:
 * `redirect-strategy`: Sets the strategy to use when the remote HTTP server returns a redirect.
    If the property is undefined, or has the "default" value, it will use Apache's `DefaultRedirectStrategy`.
    If the value is `lax` it will use `LaxRedirectStrategy` (see: https://hc.apache.org/httpcomponents-client-ga/tutorial/html/fundamentals.html)
+   If the value is `none` no redirect is followed, and the `3xx` status goes to the caller.
+   Use it when the request must not be sent to another host: on a `307` or `308` the other strategies send
+   the request again, body included, to the host in `Location`.
+* `retries`: how many times a request is sent again after a `429` or a `503` (any method, `POST` included), or after
+   an I/O error (idempotent methods only). If unset, HttpClient's default applies, which is one retry. `0` disables
+   automatic retries: use it when the request is not idempotent.
+* `max-connections`: the maximum number of connections in the pool (default 25).
+* `max-connections-per-route`: the maximum number of connections to one host (default 5). A request over the
+   limit waits for a connection.
+* `connection-request-timeout`: milliseconds a request may wait for a connection from the pool (default 180000;
+   `0` means no limit). `timeout` does not cover this wait. A request that waits longer is aborted and never sent,
+   but the pool reports it only when a connection is released: set `deadline` too if the caller needs the abort on time.
+* `deadline`: milliseconds for the whole call, from `prepare` to the complete response (default 0, no deadline).
+   At the deadline the call is cancelled and the participant aborts. If the request was already sent, the outcome
+   at the remote host is unknown.
+* `max-response-size`: the maximum size of the response body in bytes (default 0, no limit). A longer response
+   fails the call with `HttpQuery.ResponseTooLongException`: the connection is closed and the request is not sent again.
+* `cookies`: if `false`, cookies are neither stored nor sent (default `true`: the client keeps the cookies
+   it receives and sends them in later requests).
+* `system-properties`: if `false`, the client ignores the Java system properties that HttpClient reads,
+   such as the proxy, `http.agent` and the `javax.net.ssl` settings (default `true`).
+* `http-version-policy`: `negotiate` (default), `http1` or `http2`. The last two pin the HTTP version of
+   the client. `http2` without TLS means HTTP/2 with prior knowledge.
+* `url-from-context`: if `false`, the `HTTP_URL` entry is ignored and `url`, which is then required, is always
+   used (default `true`).
+* `log-failures`: what goes to the context log when the call fails. `full` (default) logs the exception,
+   `class` logs only its class name, and `none` logs nothing. The text of an exception can quote bytes
+   received from the remote host.
+* `exceptionName`: the `Context` entry that receives the exception when the call fails (unset by default: the
+   exception is not stored). At the `deadline` it receives a `java.util.concurrent.TimeoutException`.
+   Use a name that starts with a period to keep it out of the context dump.
+* `responseBytesName`: the `Context` entry that receives the response body as a `byte[]`, unchanged (unset by
+   default). `HTTP_RESPONSE` is still stored.
 * `preemptiveAuth`: if doing Basic Authentication (by presence of context value), do it on the first request (default `false`)
 * `responseBodyOnError`: should an HTTP response body be included for responses with error
    status code? (`boolean`, default `false`);
-* `maxConnections`: set the maximum number of concurrent client connections; if unset it will default to **25** concurrent connetions.+
-   **NOTE:** This value is overridable by the `http.maxConnections` Java system property, and it applies globally to the whole process.
+* `maxConnections`: legacy property. It sets the `http.maxConnections` Java system property (unless already set),
+   which applies globally to the whole process. It does not size the pool of `HttpQuery`: use `max-connections`
+   and `max-connections-per-route` for that.
 
 
 In addition, `HttpQuery` picks a few _configurable_ entries from the `Context`:
@@ -47,7 +81,8 @@ In addition, `HttpQuery` picks a few _configurable_ entries from the `Context`:
 * `HTTP_VERSION`: allows forcing an older version. Defaults to JVM default.
 * `HTTP_PARAMS`: the _query string_ (must be correctly encoded), and it's appended to the previously
    computed URL, with a `?` separating both parts
-* `HTTP_REQUEST`: a request payload (i.e., JSON String)
+* `HTTP_REQUEST`: a request payload (i.e., JSON String). It can also be a `byte[]`, which is sent unchanged;
+   in that case no charset is added to the content type.
 * `HTTP_CONTENT_TYPE`: overrides the one given with the `contentType` configuration property
 * `HTTP_HEADERS`: HTTP request headers that will be dynamically added to whatever was configured by the
    set of `httpHeader` properties.  The value of the `HTTP_HEADERS` entry in the `Context` can be of three different

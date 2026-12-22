@@ -20,13 +20,14 @@ package org.jpos.http.client;
 
 import org.apache.hc.client5.http.auth.*;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.config.TlsConfig;
+import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.DefaultRedirectStrategy;
 import org.apache.hc.client5.http.impl.LaxRedirectStrategy;
 import org.apache.hc.client5.http.impl.auth.*;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClientBuilder;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
-import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.protocol.RedirectStrategy;
@@ -38,7 +39,13 @@ import org.apache.hc.client5.http.async.methods.*;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.*;
 import org.apache.hc.core5.http.message.BasicHeader;
+import org.apache.hc.core5.http.nio.entity.AbstractBinAsyncEntityConsumer;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
+import org.apache.hc.core5.http.nio.support.AbstractAsyncResponseConsumer;
+import org.apache.hc.core5.http.protocol.HttpContext;
+import org.apache.hc.core5.http2.HttpVersionPolicy;
+import org.apache.hc.core5.util.ByteArrayBuffer;
+import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 
 import org.jpos.core.Configurable;
@@ -54,10 +61,19 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.cert.X509Certificate;
 import java.util.*;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -70,6 +86,8 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private static final String DEFAULT_MAX_CONNECTIONS = "25";
     private static final int    DEFAULT_CONNECT_TIMEOUT = 10_000; // ms
     private static final int    DEFAULT_TIMEOUT         = 15_000; // ms
+    private static final int    DEFAULT_MAX_PER_ROUTE   = 5;       // HttpClient's default
+    private static final int    DEFAULT_CONNECTION_REQUEST_TIMEOUT = 180_000; // ms, HttpClient's default
 
     /* -------------------------------------------------------------- cfg data */
     private Configuration cfg;
@@ -82,6 +100,23 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private boolean preemptiveAuth;
     private int     connectTimeout;
     private int     timeout;
+
+    /* ------------------------------------------- pool, retries and deadline */
+    private int     maxConnections;
+    private int     maxConnectionsPerRoute;
+    private int     connectionRequestTimeout;
+    private Integer retries;                 // null = HttpClient's default retry strategy
+    private long    deadline;                // ms for the whole call, 0 = none
+
+    /* --------------------------------------------- response, client, failures */
+    private int     maxResponseSize;         // bytes, 0 = no limit
+    private boolean cookies;
+    private boolean systemProperties;
+    private boolean urlFromContext;
+    private HttpVersionPolicy versionPolicy; // null = HttpClient's default (negotiate)
+    private String  logFailures;             // full, class or none
+    private String  responseBytesName;       // null = raw response not stored
+    private String  exceptionName;           // null = exception not stored
 
     /* -------------------------- context-variable names (same defaults) */
     private String urlName;
@@ -98,11 +133,12 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private boolean ignoreNullRequest;
 
     /* ------------------------------------------------------- redirect policy */
-    private RedirectStrategy redirectStrategy = DefaultRedirectStrategy.INSTANCE;
+    private RedirectStrategy redirectStrategy = DefaultRedirectStrategy.INSTANCE; // null = follow none
 
     /* ------------------------------------------------------------- clients */
     private CloseableHttpAsyncClient httpClient;          // regular TLS
     private CloseableHttpAsyncClient unsecureHttpClient;  // trust-all TLS
+    private ScheduledThreadPoolExecutor deadlineTimer;    // only when 'deadline' is set
 
     /* ========================================================================
                                   PARTICIPANT
@@ -154,21 +190,64 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         }
 
         boolean trustAll = "true".equals(ctx.getString(trustAllCertsName, "false"));
-        getHttpClient(trustAll).execute(req, httpCtx, new FutureCallback<>() {
+        AtomicReference<ScheduledFuture<?>> timer = new AtomicReference<>();
+        AtomicBoolean expired = new AtomicBoolean();
+        FutureCallback<SimpleHttpResponse> callback = new FutureCallback<>() {
             @Override
             public void completed(SimpleHttpResponse rsp) {
+                disarm(timer);
                 int sc = rsp.getCode();
                 boolean include = (sc == HttpStatus.SC_OK ||
                   sc == HttpStatus.SC_CREATED ||
                   responseOnError);
-                if (include && rsp.getBody() != null)
+                if (include && rsp.getBody() != null) {
                     ctx.put(responseName, rsp.getBodyText());
+                    if (responseBytesName != null)
+                        ctx.put(responseBytesName, rsp.getBodyBytes());
+                }
                 ctx.put(statusName, sc);          // always last
                 ctx.resume(PREPARED);
             }
-            @Override public void failed(Exception ex) { ctx.log(ex); ctx.resume(ABORTED); }
-            @Override public void cancelled()           { ctx.resume(ABORTED); }
-        });
+            @Override
+            public void failed(Exception ex) {
+                disarm(timer);
+                if (exceptionName != null)
+                    ctx.put(exceptionName, ex);
+                switch (logFailures) {
+                    case "full"  -> ctx.log(ex);
+                    case "class" -> ctx.log(ex.getClass().getName());
+                    default      -> { }
+                }
+                ctx.resume(ABORTED);
+            }
+            @Override
+            public void cancelled() {
+                disarm(timer);
+                if (expired.get())
+                    ctx.log("HttpQuery: deadline of " + deadline + " ms exceeded");
+                if (exceptionName != null) {
+                    ctx.put(exceptionName, expired.get()
+                      ? new TimeoutException("deadline of " + deadline + " ms exceeded")
+                      : new CancellationException("call cancelled"));
+                }
+                ctx.resume(ABORTED);
+            }
+        };
+
+        CloseableHttpAsyncClient client = getHttpClient(trustAll);
+        Future<SimpleHttpResponse> call = maxResponseSize > 0
+          ? client.execute(SimpleRequestProducer.create(req), new LimitedResponseConsumer(maxResponseSize), httpCtx, callback)
+          : client.execute(req, httpCtx, callback);
+
+        if (deadline > 0) {
+            /* cancelling the call closes the exchange and ends in cancelled() above */
+            timer.set(getDeadlineTimer().schedule(() -> {
+                expired.set(true);
+                call.cancel(true);
+            }, deadline, TimeUnit.MILLISECONDS));
+            if (call.isDone())
+                disarm(timer);
+        }
 
         return PREPARED | PAUSE | NO_JOIN | READONLY;
     }
@@ -225,9 +304,51 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         redirectStrategy = switch (rs) {
             case "lax"     -> LaxRedirectStrategy.INSTANCE;
             case "default" -> DefaultRedirectStrategy.INSTANCE;
+            case "none"    -> null;
             default -> throw new ConfigurationException(
-              "'redirect-strategy' must be 'default' or 'lax'");
+              "'redirect-strategy' must be 'default', 'lax' or 'none'");
         };
+
+        /* retries: unset keeps HttpClient's default strategy, 0 disables automatic retries */
+        String r = cfg.get("retries", null);
+        retries = r == null ? null : Integer.valueOf(parseInt("retries", r, 0));
+
+        /* connection pool */
+        maxConnections = parseInt("max-connections",
+          cfg.get("max-connections", DEFAULT_MAX_CONNECTIONS), 1);
+        maxConnectionsPerRoute = parseInt("max-connections-per-route",
+          cfg.get("max-connections-per-route", Integer.toString(DEFAULT_MAX_PER_ROUTE)), 1);
+        connectionRequestTimeout = parseInt("connection-request-timeout",
+          cfg.get("connection-request-timeout", Integer.toString(DEFAULT_CONNECTION_REQUEST_TIMEOUT)), 0);
+
+        /* deadline for the whole call, 0 = none */
+        deadline = parseInt("deadline", cfg.get("deadline", "0"), 0);
+
+        /* response size limit in bytes, 0 = none */
+        maxResponseSize = parseInt("max-response-size", cfg.get("max-response-size", "0"), 0);
+
+        /* raw response and failure cause, stored only when a name is given */
+        responseBytesName = cfg.get("responseBytesName", null);
+        exceptionName     = cfg.get("exceptionName", null);
+
+        logFailures = cfg.get("log-failures", "full");
+        if (!List.of("full", "class", "none").contains(logFailures))
+            throw new ConfigurationException("'log-failures' must be 'full', 'class' or 'none'");
+
+        cookies          = cfg.getBoolean("cookies", true);
+        systemProperties = cfg.getBoolean("system-properties", true);
+
+        versionPolicy = switch (cfg.get("http-version-policy", "negotiate")) {
+            case "negotiate" -> null;
+            case "http1"     -> HttpVersionPolicy.FORCE_HTTP_1;
+            case "http2"     -> HttpVersionPolicy.FORCE_HTTP_2;
+            default -> throw new ConfigurationException(
+              "'http-version-policy' must be 'negotiate', 'http1' or 'http2'");
+        };
+
+        urlFromContext = cfg.getBoolean("url-from-context", true);
+        if (!urlFromContext && (url == null || url.isEmpty()))
+            throw new ConfigurationException("'url-from-context=false' requires 'url'");
 
         /* global pool size (legacy property retained) */
         String max = Optional.ofNullable(System.getProperty("http.maxConnections"))
@@ -242,10 +363,39 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     /* ========================================================================
                                INTERNAL HELPERS
        ===================================================================== */
+    private static int parseInt(String name, String value, int min) throws ConfigurationException {
+        try {
+            int i = Integer.parseInt(value.trim());
+            if (i >= min)
+                return i;
+        } catch (NumberFormatException ignored) { }
+        throw new ConfigurationException(
+          "Bad value for " + name + ": '" + value + "' (must be an integer >= " + min + ")");
+    }
+
+    private static void disarm(AtomicReference<ScheduledFuture<?>> timer) {
+        ScheduledFuture<?> t = timer.get();
+        if (t != null)
+            t.cancel(false);
+    }
+
+    private synchronized ScheduledThreadPoolExecutor getDeadlineTimer() {
+        if (deadlineTimer == null) {
+            deadlineTimer = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "HttpQuery-deadline");
+                t.setDaemon(true);
+                return t;
+            });
+            deadlineTimer.setRemoveOnCancelPolicy(true);
+        }
+        return deadlineTimer;
+    }
+
     private SimpleHttpRequest buildRequest(Context ctx) {
         String url   = getURL(ctx);
         String m     = ctx.getString(methodName, "GET");
-        String body  = ctx.getString(requestName);
+        Object raw   = ctx.get(requestName);
+        String body  = raw instanceof byte[] ? null : ctx.getString(requestName);
         ContentType ct = getContentType(ctx);
 
         SimpleRequestBuilder b = switch (m) {
@@ -262,11 +412,16 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
           ("POST".equals(m) || "PUT".equals(m) || "PATCH".equals(m))) {
             b.setBody(body, ct);
         }
+        /* bytes go out unchanged, so no charset is added to the content type */
+        if (raw instanceof byte[] bytes && bytes.length > 0 &&
+          ("POST".equals(m) || "PUT".equals(m) || "PATCH".equals(m))) {
+            b.setBody(bytes, ContentType.parse(ctx.get(contentTypeName, contentType)));
+        }
         return b.build();
     }
 
     private String getURL(Context ctx) {
-        StringBuilder sb = new StringBuilder(ctx.getString(urlName, url));
+        StringBuilder sb = new StringBuilder(urlFromContext ? ctx.getString(urlName, url) : url);
         String params = ctx.getString(paramsName, "");
         if (!params.isEmpty()) sb.append('?').append(params);
         return sb.toString();
@@ -329,32 +484,57 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         RequestConfig defaults = RequestConfig.custom()
           .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
           .setResponseTimeout(Timeout.ofMilliseconds(timeout))
+          .setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeout))
           .build();
 
         HttpAsyncClientBuilder b = HttpAsyncClients.custom()
-          .useSystemProperties()
-          .setRedirectStrategy(redirectStrategy)
           .setDefaultRequestConfig(defaults);
 
+        if (systemProperties)
+            b.useSystemProperties();
+        if (!cookies)
+            b.disableCookieManagement();
+
+        if (redirectStrategy != null)
+            b.setRedirectStrategy(redirectStrategy);
+        else
+            b.disableRedirectHandling();
+
+        if (retries != null) {
+            if (retries == 0)
+                b.disableAutomaticRetries();
+            else
+                b.setRetryStrategy(new DefaultHttpRequestRetryStrategy(retries, TimeValue.ofSeconds(1)));
+        }
+
+        /* The pool is always built here so that the limits below reach it.
+           useSystemProperties() keeps the TLS setup the client builder would choose. */
+        PoolingAsyncClientConnectionManagerBuilder pool =
+          PoolingAsyncClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(maxConnections)
+            .setMaxConnPerRoute(maxConnectionsPerRoute);
+
+        TlsStrategy tls = null;
         if (trustAll) {
             SSLContext sc = buildTrustAllContext();
             if (sc != null) {
-                TlsStrategy tls = ClientTlsStrategyBuilder.create()
+                tls = ClientTlsStrategyBuilder.create()
                   .setSslContext(sc)
                   // Preserve the explicitly requested trust-all mode with handshake-time verification.
                   .setHostVerificationPolicy(HostnameVerificationPolicy.CLIENT)
                   .setHostnameVerifier(NoopHostnameVerifier.INSTANCE)
                   .build();
-
-                PoolingAsyncClientConnectionManager cm =
-                  PoolingAsyncClientConnectionManagerBuilder.create()
-                    .setTlsStrategy(tls)
-                    .build();
-
-                b.setConnectionManager(cm);
             }
         }
-        return b;
+        if (tls != null)
+            pool.setTlsStrategy(tls);
+        else if (systemProperties)
+            pool.useSystemProperties();
+
+        if (versionPolicy != null)
+            pool.setDefaultTlsConfig(TlsConfig.custom().setVersionPolicy(versionPolicy).build());
+
+        return b.setConnectionManager(pool.build());
     }
 
     private SSLContext buildTrustAllContext() {
@@ -373,12 +553,68 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     }
 
     /* ========================================================================
+                              RESPONSE SIZE LIMIT
+       ===================================================================== */
+    /**
+     * The response was longer than <code>max-response-size</code>. The connection is closed
+     * without reading the rest, and HttpClient does not send the request again.
+     */
+    public static class ResponseTooLongException extends ConnectionClosedException {
+        public ResponseTooLongException(int max) {
+            super("Response is longer than max-response-size (" + max + " bytes)");
+        }
+    }
+
+    /** Same result as HttpClient's SimpleResponseConsumer, but fails once the body passes the limit. */
+    private static final class LimitedResponseConsumer extends AbstractAsyncResponseConsumer<SimpleHttpResponse, byte[]> {
+        LimitedResponseConsumer(int max) {
+            super(new LimitedEntityConsumer(max));
+        }
+        @Override
+        public void informationResponse(HttpResponse response, HttpContext context) { }
+        @Override
+        protected SimpleHttpResponse buildResult(HttpResponse response, byte[] entity, ContentType contentType) {
+            SimpleHttpResponse rsp = SimpleHttpResponse.copy(response);
+            if (entity != null)
+                rsp.setBody(entity, contentType);
+            return rsp;
+        }
+    }
+
+    private static final class LimitedEntityConsumer extends AbstractBinAsyncEntityConsumer<byte[]> {
+        private final int max;
+        private final ByteArrayBuffer buffer = new ByteArrayBuffer(1024);
+
+        LimitedEntityConsumer(int max) {
+            this.max = max;
+        }
+        @Override protected void streamStart(ContentType contentType) { }
+        @Override protected int capacityIncrement() { return Integer.MAX_VALUE; }
+        @Override
+        protected void data(ByteBuffer src, boolean endOfStream) throws IOException {
+            if (src == null)
+                return;
+            if (src.remaining() > max - buffer.length())
+                throw new ResponseTooLongException(max);
+            buffer.append(src);
+        }
+        @Override protected byte[] generateContent() { return buffer.toByteArray(); }
+        @Override public void releaseResources() { buffer.clear(); }
+    }
+
+    /* ========================================================================
                                    DESTROYABLE
        ===================================================================== */
     @Override
     public void destroy() {
         closeQuiet(httpClient);       httpClient = null;
         closeQuiet(unsecureHttpClient); unsecureHttpClient = null;
+        synchronized (this) {
+            if (deadlineTimer != null) {
+                deadlineTimer.shutdownNow();
+                deadlineTimer = null;
+            }
+        }
     }
     private void closeQuiet(CloseableHttpAsyncClient c) {
         if (c != null) {

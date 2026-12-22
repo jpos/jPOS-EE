@@ -48,6 +48,24 @@ The `HttpQuery` participant has the following configuration properties:
 * `deadline`: milliseconds for the whole call, from `prepare` to the complete response (default 0, no deadline).
    At the deadline the call is cancelled and the participant aborts. If the request was already sent, the outcome
    at the remote host is unknown.
+* `max-response-size`: the maximum size of the response body in bytes (default 0, no limit). A longer response
+   fails the call with `HttpQuery.ResponseTooLongException`: the connection is closed and the request is not sent again.
+* `cookies`: if `false`, cookies are neither stored nor sent (default `true`: the client keeps the cookies
+   it receives and sends them in later requests).
+* `system-properties`: if `false`, the client ignores the Java system properties that HttpClient reads,
+   such as the proxy, `http.agent` and the `javax.net.ssl` settings (default `true`).
+* `http-version-policy`: `negotiate` (default), `http1` or `http2`. The last two pin the HTTP version of
+   the client. `http2` without TLS means HTTP/2 with prior knowledge.
+* `url-from-context`: if `false`, the `HTTP_URL` entry is ignored and `url`, which is then required, is always
+   used (default `true`).
+* `log-failures`: what goes to the context log when the call fails. `full` (default) logs the exception,
+   `class` logs only its class name, and `none` logs nothing. The text of an exception can quote bytes
+   received from the remote host.
+* `exceptionName`: the `Context` entry that receives the exception when the call fails (unset by default: the
+   exception is not stored). At the `deadline` it receives a `java.util.concurrent.TimeoutException`.
+   Use a name that starts with a period to keep it out of the context dump.
+* `responseBytesName`: the `Context` entry that receives the response body as a `byte[]`, unchanged (unset by
+   default). `HTTP_RESPONSE` is still stored.
 * `preemptiveAuth`: if doing Basic Authentication (by presence of context value), do it on the first request (default `false`)
 * `responseBodyOnError`: should an HTTP response body be included for responses with error
    status code? (`boolean`, default `false`);
@@ -63,7 +81,8 @@ In addition, `HttpQuery` picks a few _configurable_ entries from the `Context`:
 * `HTTP_VERSION`: allows forcing an older version. Defaults to JVM default.
 * `HTTP_PARAMS`: the _query string_ (must be correctly encoded), and it's appended to the previously
    computed URL, with a `?` separating both parts
-* `HTTP_REQUEST`: a request payload (i.e., JSON String)
+* `HTTP_REQUEST`: a request payload (i.e., JSON String). It can also be a `byte[]`, which is sent unchanged;
+   in that case no charset is added to the content type.
 * `HTTP_CONTENT_TYPE`: overrides the one given with the `contentType` configuration property
 * `HTTP_HEADERS`: HTTP request headers that will be dynamically added to whatever was configured by the
    set of `httpHeader` properties.  The value of the `HTTP_HEADERS` entry in the `Context` can be of three different

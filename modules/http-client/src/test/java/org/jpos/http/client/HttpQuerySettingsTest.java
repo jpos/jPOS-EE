@@ -29,23 +29,29 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.jpos.transaction.TransactionConstants.ABORTED;
 import static org.jpos.transaction.TransactionConstants.PREPARED;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Retries, redirects, pool limits and call deadline, against a local upstream.
+ * The settings of HttpQuery that change what goes over the wire, against a local upstream.
  * Each setting is tested next to the behaviour without it, which must not change.
  */
 public class HttpQuerySettingsTest {
@@ -193,10 +199,167 @@ public class HttpQuerySettingsTest {
           { "retries", "-1" }, { "retries", "x" },
           { "redirect-strategy", "never" },
           { "max-connections", "0" }, { "max-connections-per-route", "0" },
-          { "connection-request-timeout", "-1" }, { "deadline", "-1" }
+          { "connection-request-timeout", "-1" }, { "deadline", "-1" },
+          { "max-response-size", "-1" }, { "log-failures", "some" },
+          { "http-version-policy", "http3" },
+          { "url-from-context", "false" } // needs 'url'
         };
         for (String[] kv : bad)
             assertThrows(ConfigurationException.class, () -> query(kv[0], kv[1]), kv[0] + "=" + kv[1]);
+    }
+
+    @Test
+    public void testMaxResponseSize() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        HttpServer upstream = upstream(body(new byte[11], hits));
+        Context ctx = get(url(upstream));
+        assertEquals(ABORTED, run(query("max-response-size", "10", "exceptionName", "HTTP_EXCEPTION"), ctx));
+        assertNull(ctx.get("HTTP_STATUS"));
+        assertNull(ctx.get("HTTP_RESPONSE"));
+        assertInstanceOf(HttpQuery.ResponseTooLongException.class, ctx.get("HTTP_EXCEPTION"));
+        assertEquals(1, hits.get(), "the request must not be sent again");
+    }
+
+    @Test
+    public void testMaxResponseSizeOnStreamedResponse() throws Exception {
+        HttpServer upstream = upstream(trickle(5000));
+        long start = System.nanoTime();
+        assertEquals(ABORTED, run(query("max-response-size", "5"), post(url(upstream))));
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsed < 2000, "fails at the sixth byte, took " + elapsed + " ms");
+    }
+
+    @Test
+    public void testMaxResponseSizeNotReached() throws Exception {
+        HttpServer upstream = upstream(body("0123456789".getBytes(), new AtomicInteger()));
+        Context ctx = get(url(upstream));
+        assertEquals(PREPARED, run(query("max-response-size", "10"), ctx));
+        assertEquals(Integer.valueOf(200), ctx.get("HTTP_STATUS"));
+        assertEquals("0123456789", ctx.getString("HTTP_RESPONSE"));
+    }
+
+    @Test
+    public void testBytesInAndOut() throws Exception {
+        byte[] payload = { 0, (byte) 0xff, (byte) 0xfe, 0x0d, 0x0a, (byte) 0x80, 0x7f };
+        AtomicReference<String> contentType = new AtomicReference<>();
+        HttpServer upstream = upstream(ex -> {
+            contentType.set(ex.getRequestHeaders().getFirst("Content-Type"));
+            byte[] b = ex.getRequestBody().readAllBytes();
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
+        Context ctx = post(url(upstream));
+        ctx.put("HTTP_REQUEST", payload);
+        ctx.put("HTTP_CONTENT_TYPE", "application/octet-stream");
+        assertEquals(PREPARED, run(query("responseBytesName", "HTTP_RESPONSE_BYTES"), ctx));
+        assertArrayEquals(payload, ctx.get("HTTP_RESPONSE_BYTES"), "bytes must pass through unchanged");
+        assertEquals("application/octet-stream", contentType.get());
+    }
+
+    @Test
+    public void testResponseBytesNotStoredByDefault() throws Exception {
+        HttpServer upstream = upstream(body("hello".getBytes(), new AtomicInteger()));
+        Context ctx = get(url(upstream));
+        assertEquals(PREPARED, run(query(), ctx));
+        assertEquals("hello", ctx.getString("HTTP_RESPONSE"));
+        assertEquals(List.of("HTTP_URL", "HTTP_METHOD", "HTTP_RESPONSE", "HTTP_STATUS").stream().sorted().toList(),
+          ctx.getMap().keySet().stream().map(Object::toString).sorted().toList());
+    }
+
+    @Test
+    public void testCookies() throws Exception {
+        for (boolean enabled : new boolean[] { true, false }) {
+            List<String> seen = new ArrayList<>();
+            HttpServer upstream = upstream(ex -> {
+                seen.add(String.valueOf(ex.getRequestHeaders().getFirst("Cookie")));
+                ex.getRequestBody().readAllBytes();
+                ex.getResponseHeaders().add("Set-Cookie", "session=abc; Path=/");
+                ex.sendResponseHeaders(200, -1);
+                ex.close();
+            });
+            HttpQuery q = enabled ? query() : query("cookies", "false");
+            run(q, get(url(upstream)));
+            run(q, get(url(upstream)));
+            assertEquals(List.of("null", enabled ? "session=abc" : "null"), seen, "cookies=" + enabled);
+        }
+    }
+
+    @Test
+    public void testSystemProperties() throws Exception {
+        String old = System.getProperty("http.agent");
+        System.setProperty("http.agent", "agent-from-system-property");
+        try {
+            AtomicReference<String> agent = new AtomicReference<>();
+            HttpServer upstream = upstream(ex -> {
+                agent.set(ex.getRequestHeaders().getFirst("User-Agent"));
+                ex.getRequestBody().readAllBytes();
+                ex.sendResponseHeaders(200, -1);
+                ex.close();
+            });
+            run(query(), get(url(upstream)));
+            assertEquals("agent-from-system-property", agent.get());
+            run(query("system-properties", "false"), get(url(upstream)));
+            assertNotEquals("agent-from-system-property", agent.get());
+        } finally {
+            if (old == null) System.clearProperty("http.agent");
+            else System.setProperty("http.agent", old);
+        }
+    }
+
+    /** The upstream speaks HTTP/1.1 only, so a client pinned to HTTP/2 cannot complete the call. */
+    @Test
+    public void testHttpVersionPolicy() throws Exception {
+        HttpServer upstream = upstream(status(200, new AtomicInteger()));
+        Context ctx = get(url(upstream));
+        assertEquals(PREPARED, run(query("http-version-policy", "http1"), ctx));
+        assertEquals(Integer.valueOf(200), ctx.get("HTTP_STATUS"));
+        assertEquals(ABORTED, run(query("http-version-policy", "http2", "timeout", "2000"), get(url(upstream))));
+    }
+
+    @Test
+    public void testExceptionNameAndLogFailures() throws Exception {
+        String closed = "http://localhost:" + closedPort() + "/pay";
+
+        Context ctx = post(closed);
+        assertEquals(ABORTED, run(query(), ctx));
+        assertEquals(1, logged(ctx).size());
+        assertInstanceOf(Exception.class, logged(ctx).get(0), "the default logs the exception");
+        assertTrue(ctx.getMap().values().stream().noneMatch(v -> v instanceof Exception),
+          "the exception is not stored by default");
+
+        ctx = post(closed);
+        assertEquals(ABORTED, run(query("log-failures", "class", "exceptionName", ".HTTP_EXCEPTION"), ctx));
+        Exception ex = ctx.get(".HTTP_EXCEPTION");
+        assertInstanceOf(IOException.class, ex);
+        assertEquals(List.of(ex.getClass().getName()), logged(ctx));
+
+        ctx = post(closed);
+        assertEquals(ABORTED, run(query("log-failures", "none", "exceptionName", ".HTTP_EXCEPTION"), ctx));
+        assertInstanceOf(IOException.class, ctx.get(".HTTP_EXCEPTION"));
+        assertTrue(logged(ctx).isEmpty());
+    }
+
+    @Test
+    public void testExceptionNameAtDeadline() throws Exception {
+        HttpServer upstream = upstream(trickle(5000));
+        Context ctx = post(url(upstream));
+        assertEquals(ABORTED, run(query("deadline", "300", "exceptionName", ".HTTP_EXCEPTION"), ctx));
+        assertInstanceOf(TimeoutException.class, ctx.get(".HTTP_EXCEPTION"));
+    }
+
+    @Test
+    public void testUrlFromContext() throws Exception {
+        AtomicInteger configuredHits = new AtomicInteger();
+        AtomicInteger contextHits = new AtomicInteger();
+        HttpServer configured = upstream(status(200, configuredHits));
+        HttpServer fromContext = upstream(status(200, contextHits));
+
+        run(query("url", url(configured)), post(url(fromContext)));
+        assertEquals(List.of(0, 1), List.of(configuredHits.get(), contextHits.get()), "HTTP_URL wins by default");
+
+        run(query("url", url(configured), "url-from-context", "false"), post(url(fromContext)));
+        assertEquals(List.of(1, 1), List.of(configuredHits.get(), contextHits.get()), "HTTP_URL must be ignored");
     }
 
     /* ---------------------------------------------------------------- helpers */
@@ -216,6 +379,33 @@ public class HttpQuerySettingsTest {
         ctx.put("HTTP_METHOD", "POST");
         ctx.put("HTTP_REQUEST", "{\"amount\":100}");
         return ctx;
+    }
+
+    private Context get(String url) {
+        Context ctx = new Context();
+        ctx.put("HTTP_URL", url);
+        ctx.put("HTTP_METHOD", "GET");
+        return ctx;
+    }
+
+    private List<Object> logged(Context ctx) {
+        return new ArrayList<>(ctx.getLogEvent().getPayLoad());
+    }
+
+    private int closedPort() throws IOException {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        }
+    }
+
+    private HttpHandler body(byte[] body, AtomicInteger hits) {
+        return ex -> {
+            hits.incrementAndGet();
+            ex.getRequestBody().readAllBytes();
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        };
     }
 
     /** Runs the participant the way the TransactionManager does, and returns what it resumes with. */

@@ -20,13 +20,13 @@ package org.jpos.http.client;
 
 import org.apache.hc.client5.http.auth.*;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.DefaultRedirectStrategy;
 import org.apache.hc.client5.http.impl.LaxRedirectStrategy;
 import org.apache.hc.client5.http.impl.auth.*;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClientBuilder;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
-import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.protocol.RedirectStrategy;
@@ -39,6 +39,7 @@ import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.*;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
+import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 
 import org.jpos.core.Configurable;
@@ -58,6 +59,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.cert.X509Certificate;
 import java.util.*;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -70,6 +76,8 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private static final String DEFAULT_MAX_CONNECTIONS = "25";
     private static final int    DEFAULT_CONNECT_TIMEOUT = 10_000; // ms
     private static final int    DEFAULT_TIMEOUT         = 15_000; // ms
+    private static final int    DEFAULT_MAX_PER_ROUTE   = 5;       // HttpClient's default
+    private static final int    DEFAULT_CONNECTION_REQUEST_TIMEOUT = 180_000; // ms, HttpClient's default
 
     /* -------------------------------------------------------------- cfg data */
     private Configuration cfg;
@@ -82,6 +90,13 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private boolean preemptiveAuth;
     private int     connectTimeout;
     private int     timeout;
+
+    /* ------------------------------------------- pool, retries and deadline */
+    private int     maxConnections;
+    private int     maxConnectionsPerRoute;
+    private int     connectionRequestTimeout;
+    private Integer retries;                 // null = HttpClient's default retry strategy
+    private long    deadline;                // ms for the whole call, 0 = none
 
     /* -------------------------- context-variable names (same defaults) */
     private String urlName;
@@ -98,11 +113,12 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     private boolean ignoreNullRequest;
 
     /* ------------------------------------------------------- redirect policy */
-    private RedirectStrategy redirectStrategy = DefaultRedirectStrategy.INSTANCE;
+    private RedirectStrategy redirectStrategy = DefaultRedirectStrategy.INSTANCE; // null = follow none
 
     /* ------------------------------------------------------------- clients */
     private CloseableHttpAsyncClient httpClient;          // regular TLS
     private CloseableHttpAsyncClient unsecureHttpClient;  // trust-all TLS
+    private ScheduledThreadPoolExecutor deadlineTimer;    // only when 'deadline' is set
 
     /* ========================================================================
                                   PARTICIPANT
@@ -154,9 +170,11 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         }
 
         boolean trustAll = "true".equals(ctx.getString(trustAllCertsName, "false"));
-        getHttpClient(trustAll).execute(req, httpCtx, new FutureCallback<>() {
+        AtomicReference<ScheduledFuture<?>> timer = new AtomicReference<>();
+        Future<SimpleHttpResponse> call = getHttpClient(trustAll).execute(req, httpCtx, new FutureCallback<>() {
             @Override
             public void completed(SimpleHttpResponse rsp) {
+                disarm(timer);
                 int sc = rsp.getCode();
                 boolean include = (sc == HttpStatus.SC_OK ||
                   sc == HttpStatus.SC_CREATED ||
@@ -166,9 +184,19 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
                 ctx.put(statusName, sc);          // always last
                 ctx.resume(PREPARED);
             }
-            @Override public void failed(Exception ex) { ctx.log(ex); ctx.resume(ABORTED); }
-            @Override public void cancelled()           { ctx.resume(ABORTED); }
+            @Override public void failed(Exception ex) { disarm(timer); ctx.log(ex); ctx.resume(ABORTED); }
+            @Override public void cancelled()           { disarm(timer); ctx.resume(ABORTED); }
         });
+
+        if (deadline > 0) {
+            /* cancelling the call closes the exchange and ends in cancelled() above */
+            timer.set(getDeadlineTimer().schedule(() -> {
+                if (call.cancel(true))
+                    ctx.log("HttpQuery: deadline of " + deadline + " ms exceeded");
+            }, deadline, TimeUnit.MILLISECONDS));
+            if (call.isDone())
+                disarm(timer);
+        }
 
         return PREPARED | PAUSE | NO_JOIN | READONLY;
     }
@@ -225,9 +253,25 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         redirectStrategy = switch (rs) {
             case "lax"     -> LaxRedirectStrategy.INSTANCE;
             case "default" -> DefaultRedirectStrategy.INSTANCE;
+            case "none"    -> null;
             default -> throw new ConfigurationException(
-              "'redirect-strategy' must be 'default' or 'lax'");
+              "'redirect-strategy' must be 'default', 'lax' or 'none'");
         };
+
+        /* retries: unset keeps HttpClient's default strategy, 0 disables automatic retries */
+        String r = cfg.get("retries", null);
+        retries = r == null ? null : Integer.valueOf(parseInt("retries", r, 0));
+
+        /* connection pool */
+        maxConnections = parseInt("max-connections",
+          cfg.get("max-connections", DEFAULT_MAX_CONNECTIONS), 1);
+        maxConnectionsPerRoute = parseInt("max-connections-per-route",
+          cfg.get("max-connections-per-route", Integer.toString(DEFAULT_MAX_PER_ROUTE)), 1);
+        connectionRequestTimeout = parseInt("connection-request-timeout",
+          cfg.get("connection-request-timeout", Integer.toString(DEFAULT_CONNECTION_REQUEST_TIMEOUT)), 0);
+
+        /* deadline for the whole call, 0 = none */
+        deadline = parseInt("deadline", cfg.get("deadline", "0"), 0);
 
         /* global pool size (legacy property retained) */
         String max = Optional.ofNullable(System.getProperty("http.maxConnections"))
@@ -242,6 +286,34 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     /* ========================================================================
                                INTERNAL HELPERS
        ===================================================================== */
+    private static int parseInt(String name, String value, int min) throws ConfigurationException {
+        try {
+            int i = Integer.parseInt(value.trim());
+            if (i >= min)
+                return i;
+        } catch (NumberFormatException ignored) { }
+        throw new ConfigurationException(
+          "Bad value for " + name + ": '" + value + "' (must be an integer >= " + min + ")");
+    }
+
+    private static void disarm(AtomicReference<ScheduledFuture<?>> timer) {
+        ScheduledFuture<?> t = timer.get();
+        if (t != null)
+            t.cancel(false);
+    }
+
+    private synchronized ScheduledThreadPoolExecutor getDeadlineTimer() {
+        if (deadlineTimer == null) {
+            deadlineTimer = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "HttpQuery-deadline");
+                t.setDaemon(true);
+                return t;
+            });
+            deadlineTimer.setRemoveOnCancelPolicy(true);
+        }
+        return deadlineTimer;
+    }
+
     private SimpleHttpRequest buildRequest(Context ctx) {
         String url   = getURL(ctx);
         String m     = ctx.getString(methodName, "GET");
@@ -329,32 +401,50 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
         RequestConfig defaults = RequestConfig.custom()
           .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
           .setResponseTimeout(Timeout.ofMilliseconds(timeout))
+          .setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeout))
           .build();
 
         HttpAsyncClientBuilder b = HttpAsyncClients.custom()
           .useSystemProperties()
-          .setRedirectStrategy(redirectStrategy)
           .setDefaultRequestConfig(defaults);
 
+        if (redirectStrategy != null)
+            b.setRedirectStrategy(redirectStrategy);
+        else
+            b.disableRedirectHandling();
+
+        if (retries != null) {
+            if (retries == 0)
+                b.disableAutomaticRetries();
+            else
+                b.setRetryStrategy(new DefaultHttpRequestRetryStrategy(retries, TimeValue.ofSeconds(1)));
+        }
+
+        /* The pool is always built here so that the limits below reach it.
+           useSystemProperties() keeps the TLS setup the client builder would choose. */
+        PoolingAsyncClientConnectionManagerBuilder pool =
+          PoolingAsyncClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(maxConnections)
+            .setMaxConnPerRoute(maxConnectionsPerRoute);
+
+        TlsStrategy tls = null;
         if (trustAll) {
             SSLContext sc = buildTrustAllContext();
             if (sc != null) {
-                TlsStrategy tls = ClientTlsStrategyBuilder.create()
+                tls = ClientTlsStrategyBuilder.create()
                   .setSslContext(sc)
                   // Preserve the explicitly requested trust-all mode with handshake-time verification.
                   .setHostVerificationPolicy(HostnameVerificationPolicy.CLIENT)
                   .setHostnameVerifier(NoopHostnameVerifier.INSTANCE)
                   .build();
-
-                PoolingAsyncClientConnectionManager cm =
-                  PoolingAsyncClientConnectionManagerBuilder.create()
-                    .setTlsStrategy(tls)
-                    .build();
-
-                b.setConnectionManager(cm);
             }
         }
-        return b;
+        if (tls != null)
+            pool.setTlsStrategy(tls);
+        else
+            pool.useSystemProperties();
+
+        return b.setConnectionManager(pool.build());
     }
 
     private SSLContext buildTrustAllContext() {
@@ -379,6 +469,12 @@ public class HttpQuery extends Log implements AbortParticipant, Configurable, De
     public void destroy() {
         closeQuiet(httpClient);       httpClient = null;
         closeQuiet(unsecureHttpClient); unsecureHttpClient = null;
+        synchronized (this) {
+            if (deadlineTimer != null) {
+                deadlineTimer.shutdownNow();
+                deadlineTimer = null;
+            }
+        }
     }
     private void closeQuiet(CloseableHttpAsyncClient c) {
         if (c != null) {

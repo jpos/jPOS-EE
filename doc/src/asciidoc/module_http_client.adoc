@@ -33,11 +33,27 @@ The `HttpQuery` participant has the following configuration properties:
 * `redirect-strategy`: Sets the strategy to use when the remote HTTP server returns a redirect.
    If the property is undefined, or has the "default" value, it will use Apache's `DefaultRedirectStrategy`.
    If the value is `lax` it will use `LaxRedirectStrategy` (see: https://hc.apache.org/httpcomponents-client-ga/tutorial/html/fundamentals.html)
+   If the value is `none` no redirect is followed, and the `3xx` status goes to the caller.
+   Use it when the request must not be sent to another host: on a `307` or `308` the other strategies send
+   the request again, body included, to the host in `Location`.
+* `retries`: how many times a request is sent again after a `429` or a `503` (any method, `POST` included), or after
+   an I/O error (idempotent methods only). If unset, HttpClient's default applies, which is one retry. `0` disables
+   automatic retries: use it when the request is not idempotent.
+* `max-connections`: the maximum number of connections in the pool (default 25).
+* `max-connections-per-route`: the maximum number of connections to one host (default 5). A request over the
+   limit waits for a connection.
+* `connection-request-timeout`: milliseconds a request may wait for a connection from the pool (default 180000;
+   `0` means no limit). `timeout` does not cover this wait. A request that waits longer is aborted and never sent,
+   but the pool reports it only when a connection is released: set `deadline` too if the caller needs the abort on time.
+* `deadline`: milliseconds for the whole call, from `prepare` to the complete response (default 0, no deadline).
+   At the deadline the call is cancelled and the participant aborts. If the request was already sent, the outcome
+   at the remote host is unknown.
 * `preemptiveAuth`: if doing Basic Authentication (by presence of context value), do it on the first request (default `false`)
 * `responseBodyOnError`: should an HTTP response body be included for responses with error
    status code? (`boolean`, default `false`);
-* `maxConnections`: set the maximum number of concurrent client connections; if unset it will default to **25** concurrent connetions.+
-   **NOTE:** This value is overridable by the `http.maxConnections` Java system property, and it applies globally to the whole process.
+* `maxConnections`: legacy property. It sets the `http.maxConnections` Java system property (unless already set),
+   which applies globally to the whole process. It does not size the pool of `HttpQuery`: use `max-connections`
+   and `max-connections-per-route` for that.
 
 
 In addition, `HttpQuery` picks a few _configurable_ entries from the `Context`:
